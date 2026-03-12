@@ -1,0 +1,793 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Pixel Leap - Free HTML5 Game</title>
+  <meta name="description" content="Play Pixel Leap - Tap to jump across gaps while magnetic fields pull you toward pixel platforms.">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <meta name="theme-color" content="#0d0d1a">
+
+  <!-- Open Graph -->
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Pixel Leap - Free HTML5 Game">
+  <meta property="og:description" content="Tap to jump across gaps while magnetic fields pull you toward pixel platforms. Beat your high score!">
+  <meta property="og:url" content="https://balinti.github.io/pixel-leap/">
+  <meta property="og:image" content="https://balinti.github.io/pixel-leap/og.png">
+
+  <!-- Twitter Card -->
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Pixel Leap - Free HTML5 Game">
+  <meta name="twitter:description" content="Tap to jump across gaps while magnetic fields pull you toward pixel platforms.">
+  <meta name="twitter:image" content="https://balinti.github.io/pixel-leap/og.png">
+
+  <!-- AdSense -->
+  <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-4099346100621490" crossorigin="anonymous"></script>
+
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    html, body {
+      width: 100%; height: 100%;
+      background: #06060f;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      font-family: 'Courier New', monospace;
+      overflow: hidden;
+    }
+
+    #game-wrap {
+      position: relative;
+      width: 100%;
+      max-width: 420px;
+      height: 100vh;
+      max-height: 750px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+    }
+
+    #gameCanvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      touch-action: none;
+      image-rendering: pixelated;
+      image-rendering: crisp-edges;
+    }
+
+    #about-section {
+      width: 100%;
+      max-width: 420px;
+      color: #555;
+      font-size: 12px;
+      line-height: 1.6;
+      padding: 8px 16px;
+      flex-shrink: 0;
+    }
+    #about-section summary {
+      cursor: pointer;
+      color: #666;
+      user-select: none;
+    }
+    #about-section a { color: #7a6fff; text-decoration: none; }
+  </style>
+</head>
+<body>
+
+<div id="game-wrap">
+  <canvas id="gameCanvas"></canvas>
+</div>
+
+<details id="about-section">
+  <summary>About Pixel Leap</summary>
+  <p style="margin-top:6px">
+    Pixel Leap is a free hyper-casual HTML5 game. Run across neon floating platforms, jump with a tap,
+    and use magnetic lock rings to snap onto platforms mid-air. Chain perfect landings for score multipliers.
+    Watch out for magnet-off platforms — those require raw timing! Speed and difficulty increase over time.
+    Built with vanilla JavaScript and Canvas 2D. No downloads, no installs — play instantly in your browser.
+    <br><br>
+    <a href="https://balinti.github.io/pixel-leap/" rel="canonical">Play Pixel Leap online</a> |
+    Controls: Tap or Space/Enter to jump.
+  </p>
+</details>
+
+<script>
+'use strict';
+
+// ─── Constants ────────────────────────────────────────────────────────────────
+const LS_KEY = 'pixel_leap_best';
+const PLAYER_X_RATIO = 0.27; // player sits at 27% screen width
+const GRAVITY = 1800;        // px/s²  (CSS pixels)
+const JUMP_VEL = -640;       // px/s
+const PLATFORM_H = 12;
+const MIN_GAP = 90;
+const MAX_GAP = 220;
+const INITIAL_SPEED = 180;   // px/s world scroll speed
+const MAX_SPEED = 520;
+const LOCK_ARC_DURATION = 0.38; // seconds for snap arc
+
+// ─── Canvas setup ─────────────────────────────────────────────────────────────
+const canvas = document.getElementById('gameCanvas');
+const ctx = canvas.getContext('2d');
+let W, H, DPR;
+
+function resize() {
+  const wrap = document.getElementById('game-wrap');
+  const rect = wrap.getBoundingClientRect();
+  W = rect.width;
+  H = rect.height;
+  DPR = window.devicePixelRatio || 1;
+  canvas.width  = Math.round(W * DPR);
+  canvas.height = Math.round(H * DPR);
+  canvas.style.width  = W + 'px';
+  canvas.style.height = H + 'px';
+}
+resize();
+window.addEventListener('resize', () => { resize(); });
+
+// ─── State ────────────────────────────────────────────────────────────────────
+let state = 'start'; // 'start' | 'playing' | 'gameover'
+let score, best, elapsed, worldSpeed, hue;
+let player, platforms, particles, shakeFrames, shakeMag;
+let lockArc = null; // { from, to, t, total, trail }
+let slowMo = 0;     // seconds of slow-mo remaining
+let lastTime = null;
+
+// ─── Utilities ────────────────────────────────────────────────────────────────
+function rnd(a, b) { return a + Math.random() * (b - a); }
+function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+function lerp(a, b, t) { return a + (b - a) * t; }
+
+function easeOutQuad(t) { return 1 - (1 - t) * (1 - t); }
+function easeInQuad(t)  { return t * t; }
+
+// ─── Platform factory ─────────────────────────────────────────────────────────
+function makePlatform(x, y, w, magnetOn) {
+  return {
+    x, y, w,
+    magnetOn,          // bool: does snap-lock work?
+    ringRadius: 0,     // computed each frame
+    pulse: Math.random() * Math.PI * 2, // phase for pulsing
+    driftX: 0, driftY: 0,
+    driftPhase: Math.random() * Math.PI * 2,
+    driftAmp: 0,       // set > 0 after 30s
+    locked: false,     // player already used this for lock
+  };
+}
+
+// ─── Init / Reset ─────────────────────────────────────────────────────────────
+function initGame() {
+  score    = 0;
+  elapsed  = 0;
+  worldSpeed = INITIAL_SPEED;
+  hue      = 200;
+  shakeFrames = 0;
+  shakeMag = 0;
+  slowMo   = 0;
+  lockArc  = null;
+  particles = [];
+
+  // Player
+  const startY = H * 0.55;
+  player = {
+    x: W * PLAYER_X_RATIO,
+    y: startY,
+    vy: 0,
+    w: 16, h: 16,
+    onGround: false,
+    groundPlatIdx: -1,
+    jumping: false,
+    dead: false,
+    colorHue: 60,
+    trail: [],
+  };
+
+  // Seed platforms
+  platforms = [];
+  // First platform right under player
+  const p0w = 140;
+  platforms.push(makePlatform(player.x - p0w * 0.5, startY + player.h, p0w, false));
+  // Generate ahead
+  let nx = player.x + p0w * 0.5 + rnd(MIN_GAP, 140);
+  for (let i = 0; i < 7; i++) {
+    nx = spawnPlatform(nx);
+  }
+}
+
+function spawnPlatform(nx) {
+  const pw = rnd(55, 130);
+  const py = H * 0.35 + rnd(0, H * 0.32);
+  const magnetChance = elapsed < 60 ? 0.72 : Math.max(0.35, 0.72 - elapsed * 0.003);
+  const mag = Math.random() < magnetChance;
+  platforms.push(makePlatform(nx, py, pw, mag));
+  return nx + pw + rnd(MIN_GAP, MAX_GAP + elapsed * 0.7);
+}
+
+// ─── Input ────────────────────────────────────────────────────────────────────
+function handleInput() {
+  if (state === 'start' || state === 'gameover') {
+    startGame();
+    return;
+  }
+  if (state === 'playing') {
+    doJump();
+  }
+}
+
+function startGame() {
+  if (state === 'gameover') {
+    best = parseInt(localStorage.getItem(LS_KEY) || '0');
+  }
+  initGame();
+  state = 'playing';
+}
+
+function doJump() {
+  if (player.dead) return;
+  // Cancel any lock arc
+  if (lockArc) { lockArc = null; }
+  if (player.onGround || player.groundPlatIdx >= 0) {
+    player.vy = JUMP_VEL;
+    player.onGround = false;
+    player.groundPlatIdx = -1;
+    player.jumping = true;
+    spawnParticles(player.x + player.w / 2, player.y + player.h, 6, hue, 1.2);
+  }
+}
+
+canvas.addEventListener('pointerdown', (e) => { e.preventDefault(); handleInput(); });
+window.addEventListener('keydown', (e) => {
+  if (e.code === 'Space' || e.code === 'Enter') { e.preventDefault(); handleInput(); }
+});
+
+// ─── Particles ────────────────────────────────────────────────────────────────
+function spawnParticles(x, y, count, h, speedMul = 1) {
+  for (let i = 0; i < count; i++) {
+    const angle = rnd(0, Math.PI * 2);
+    const speed = rnd(40, 140) * speedMul;
+    particles.push({
+      x, y,
+      vx: Math.cos(angle) * speed,
+      vy: Math.sin(angle) * speed - 60,
+      life: 1, maxLife: rnd(0.3, 0.7),
+      size: rnd(2, 5),
+      hue: h + rnd(-20, 20),
+    });
+  }
+}
+
+function updateParticles(dt) {
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    p.vy += 300 * dt;
+    p.life -= dt / p.maxLife;
+    if (p.life <= 0) particles.splice(i, 1);
+  }
+}
+
+function drawParticles() {
+  for (const p of particles) {
+    ctx.globalAlpha = clamp(p.life, 0, 1);
+    ctx.fillStyle = `hsl(${p.hue},100%,70%)`;
+    const s = p.size * p.life;
+    ctx.fillRect(p.x - s / 2, p.y - s / 2, s, s);
+  }
+  ctx.globalAlpha = 1;
+}
+
+// ─── Lock Arc ─────────────────────────────────────────────────────────────────
+function startLockArc(platIdx) {
+  const plat = platforms[platIdx];
+  // Target: center-top of platform
+  const tx = plat.x + plat.w / 2 - player.w / 2;
+  const ty = plat.y - player.h;
+  const fx = player.x, fy = player.y;
+  lockArc = {
+    fromX: fx, fromY: fy,
+    toX: tx, toY: ty,
+    platIdx,
+    t: 0,
+    total: LOCK_ARC_DURATION,
+    trail: [],
+  };
+  player.vy = 0;
+  player.onGround = false;
+  player.groundPlatIdx = -1;
+}
+
+function updateLockArc(dt) {
+  if (!lockArc) return;
+  lockArc.t += dt;
+  const frac = clamp(lockArc.t / lockArc.total, 0, 1);
+
+  // Arc: quadratic bezier with control point above midpoint
+  const mx = (lockArc.fromX + lockArc.toX) / 2;
+  const my = Math.min(lockArc.fromY, lockArc.toY) - 80;
+
+  const ef = easeOutQuad(frac);
+  const ix = lerp(lerp(lockArc.fromX, mx, ef), lerp(mx, lockArc.toX, ef), ef);
+  const iy = lerp(lerp(lockArc.fromY, my, ef), lerp(my, lockArc.toY, ef), ef);
+
+  // Store trail
+  lockArc.trail.push({ x: ix, y: iy });
+  if (lockArc.trail.length > 18) lockArc.trail.shift();
+
+  player.x = ix;
+  player.y = iy;
+
+  if (frac >= 1) {
+    // Land
+    player.x = lockArc.toX;
+    player.y = lockArc.toY;
+    player.vy = 0;
+    player.onGround = true;
+    player.groundPlatIdx = lockArc.platIdx;
+    platforms[lockArc.platIdx].locked = true;
+    spawnParticles(player.x + player.w / 2, player.y + player.h, 14, hue + 120, 1.5);
+    doShake(2, 4); // small landing shake
+    score += 15; // lock bonus
+    lockArc = null;
+  }
+}
+
+function drawLockArc() {
+  if (!lockArc || lockArc.trail.length < 2) return;
+  ctx.save();
+  for (let i = 1; i < lockArc.trail.length; i++) {
+    const frac = i / lockArc.trail.length;
+    ctx.strokeStyle = `hsla(${hue + 120},100%,75%,${frac * 0.8})`;
+    ctx.lineWidth = frac * 4;
+    ctx.beginPath();
+    ctx.moveTo(lockArc.trail[i - 1].x, lockArc.trail[i - 1].y);
+    ctx.lineTo(lockArc.trail[i].x, lockArc.trail[i].y);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+// ─── Screen Shake ─────────────────────────────────────────────────────────────
+function doShake(frames, mag) {
+  shakeFrames = frames;
+  shakeMag = mag;
+}
+
+// ─── Update ───────────────────────────────────────────────────────────────────
+function update(dt) {
+  elapsed += dt;
+  hue = (hue + dt * 18) % 360;
+  player.colorHue = (player.colorHue + dt * 40) % 360;
+
+  // Ramp speed
+  worldSpeed = clamp(INITIAL_SPEED + elapsed * 4.5, INITIAL_SPEED, MAX_SPEED);
+
+  // Slow-mo tick
+  const effectiveDt = slowMo > 0 ? dt * 0.25 : dt;
+  if (slowMo > 0) slowMo -= dt;
+
+  // Lock arc takes over player movement
+  if (lockArc) {
+    updateLockArc(effectiveDt);
+  } else if (!player.dead) {
+    // Normal physics
+    player.vy += GRAVITY * effectiveDt;
+    player.y  += player.vy * effectiveDt;
+  }
+
+  // Scroll world
+  const scroll = worldSpeed * effectiveDt;
+  for (const p of platforms) {
+    p.x -= scroll;
+    // Drift (after 30s)
+    if (elapsed > 30) {
+      p.driftAmp = Math.min(18, (elapsed - 30) * 0.3);
+      p.driftPhase += effectiveDt * 1.1;
+      p.y += Math.sin(p.driftPhase) * p.driftAmp * effectiveDt;
+      p.y = clamp(p.y, H * 0.2, H * 0.82);
+    }
+  }
+
+  // Update platform pulse
+  for (const p of platforms) {
+    p.pulse += effectiveDt * 3.5;
+    // Ring radius (shrinks with difficulty)
+    const baseRing = elapsed < 60 ? 38 : Math.max(20, 38 - (elapsed - 60) * 0.15);
+    if (p.magnetOn) {
+      // After 60s: pulse on/off rhythm (2s on, 1.5s off)
+      if (elapsed > 60) {
+        const cycle = (p.pulse / 3.5) % 3.5; // 3.5s cycle
+        p.ringVisible = cycle < 2.0;
+      } else {
+        p.ringVisible = true;
+      }
+      p.ringRadius = p.ringVisible ? baseRing + Math.sin(p.pulse * 2) * 5 : 0;
+    } else {
+      p.ringVisible = false;
+      p.ringRadius = 0;
+    }
+  }
+
+  // Ground collision (only if not in lock arc)
+  if (!lockArc && !player.dead) {
+    player.onGround = false;
+    for (let i = 0; i < platforms.length; i++) {
+      const p = platforms[i];
+      const px = player.x, py = player.y, pw2 = player.w, ph = player.h;
+      const prevY = py - player.vy * effectiveDt;
+      if (
+        player.vy >= 0 &&
+        px + pw2 > p.x && px < p.x + p.w &&
+        prevY + ph <= p.y + 4 &&
+        py + ph >= p.y && py + ph <= p.y + PLATFORM_H + 8
+      ) {
+        player.y = p.y - ph;
+        player.vy = 0;
+        player.onGround = true;
+        player.groundPlatIdx = i;
+        player.jumping = false;
+        score += Math.floor(worldSpeed * dt * 0.1);
+      }
+    }
+  }
+
+  // Lock detection (airborne, not already in arc)
+  if (!lockArc && !player.dead && !player.onGround) {
+    for (let i = 0; i < platforms.length; i++) {
+      const p = platforms[i];
+      if (!p.magnetOn || !p.ringVisible || p.locked) continue;
+      const cx = p.x + p.w / 2;
+      const cy = p.y;
+      const pcx = player.x + player.w / 2;
+      const pcy = player.y + player.h / 2;
+      const dist = Math.hypot(pcx - cx, pcy - cy);
+      if (dist < p.ringRadius) {
+        // Graze: entered ring while still some time left
+        const isGraze = dist > p.ringRadius * 0.55;
+        if (isGraze) {
+          slowMo = 0.12;
+          score += 5;
+          spawnParticles(pcx, pcy, 5, hue + 60, 0.8);
+        }
+        startLockArc(i);
+        break;
+      }
+    }
+  }
+
+  // Player trail
+  player.trail.push({ x: player.x, y: player.y });
+  if (player.trail.length > 10) player.trail.shift();
+
+  // Death: fell off bottom or left screen
+  if (!player.dead && (player.y > H + 60 || player.x + player.w < 0)) {
+    killPlayer();
+  }
+
+  // Cull off-screen platforms & spawn new
+  while (platforms.length > 0 && platforms[0].x + platforms[0].w < -60) {
+    platforms.shift();
+    score += 2;
+  }
+  const lastPlat = platforms[platforms.length - 1];
+  if (lastPlat && lastPlat.x + lastPlat.w < W + 400) {
+    spawnPlatform(lastPlat.x + lastPlat.w + rnd(MIN_GAP, MAX_GAP + Math.min(elapsed * 1.2, 120)));
+  }
+
+  updateParticles(dt);
+}
+
+function killPlayer() {
+  player.dead = true;
+  doShake(18, 10);
+  spawnParticles(player.x + player.w / 2, player.y + player.h / 2, 30, 0, 2);
+  const prev = parseInt(localStorage.getItem(LS_KEY) || '0');
+  if (score > prev) localStorage.setItem(LS_KEY, String(score));
+  best = Math.max(prev, score);
+  setTimeout(() => { state = 'gameover'; }, 900);
+}
+
+// ─── Draw ─────────────────────────────────────────────────────────────────────
+function draw() {
+  // Shake offset
+  let ox = 0, oy = 0;
+  if (shakeFrames > 0) {
+    ox = rnd(-shakeMag, shakeMag);
+    oy = rnd(-shakeMag, shakeMag);
+    shakeFrames--;
+  }
+
+  // Scale for DPR
+  ctx.setTransform(DPR, 0, 0, DPR, ox * DPR, oy * DPR);
+
+  // Background gradient
+  const bg = ctx.createLinearGradient(0, 0, 0, H);
+  bg.addColorStop(0, '#06060f');
+  bg.addColorStop(1, `hsl(${hue},30%,7%)`);
+  ctx.fillStyle = bg;
+  ctx.fillRect(-ox, -oy, W, H);
+
+  // Subtle grid lines
+  ctx.strokeStyle = `hsla(${hue},40%,18%,0.25)`;
+  ctx.lineWidth = 0.5;
+  const gridSize = 40;
+  const gridOffX = (elapsed * worldSpeed * 0.08) % gridSize;
+  for (let x = -gridOffX; x < W; x += gridSize) {
+    ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke();
+  }
+  for (let y = 0; y < H; y += gridSize) {
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke();
+  }
+
+  if (state === 'start') {
+    drawStartScreen();
+    return;
+  }
+
+  // Platforms
+  for (const p of platforms) {
+    drawPlatform(p);
+  }
+
+  // Lock arc trail
+  drawLockArc();
+
+  // Player trail
+  for (let i = 0; i < player.trail.length; i++) {
+    const frac = i / player.trail.length;
+    ctx.globalAlpha = frac * 0.4;
+    ctx.fillStyle = `hsl(${player.colorHue},100%,70%)`;
+    const s = player.w * frac * 0.9;
+    ctx.fillRect(player.trail[i].x + (player.w - s) / 2, player.trail[i].y + (player.h - s) / 2, s, s);
+  }
+  ctx.globalAlpha = 1;
+
+  // Player
+  if (!player.dead) {
+    // Glow
+    ctx.shadowColor = `hsl(${player.colorHue},100%,65%)`;
+    ctx.shadowBlur = 12;
+    ctx.fillStyle = `hsl(${player.colorHue},100%,65%)`;
+    ctx.fillRect(player.x, player.y, player.w, player.h);
+    ctx.shadowBlur = 0;
+
+    // Pixel detail — inner highlight
+    ctx.fillStyle = `hsla(${player.colorHue},100%,85%,0.6)`;
+    ctx.fillRect(player.x + 3, player.y + 3, 5, 5);
+  }
+
+  drawParticles();
+  drawHUD();
+
+  if (state === 'gameover') {
+    drawGameOver();
+  }
+}
+
+function drawPlatform(p) {
+  const top = p.y, left = p.x, w = p.w;
+
+  // Ring (magnet lock window)
+  if (p.magnetOn && p.ringVisible && p.ringRadius > 0) {
+    const cx = left + w / 2, cy = top;
+    const pulse = 0.6 + 0.4 * Math.sin(p.pulse * 2);
+    ctx.save();
+    ctx.strokeStyle = `hsla(${hue + 160},100%,65%,${0.55 * pulse})`;
+    ctx.lineWidth = 2;
+    ctx.setLineDash([5, 4]);
+    ctx.beginPath();
+    ctx.arc(cx, cy, p.ringRadius, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    // Inner glow circle
+    const rg = ctx.createRadialGradient(cx, cy, 0, cx, cy, p.ringRadius);
+    rg.addColorStop(0, `hsla(${hue + 160},100%,70%,${0.12 * pulse})`);
+    rg.addColorStop(1, 'transparent');
+    ctx.fillStyle = rg;
+    ctx.beginPath();
+    ctx.arc(cx, cy, p.ringRadius, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // Platform body
+  const platHue = p.magnetOn ? hue + 140 : hue;
+  ctx.save();
+  ctx.shadowColor = `hsl(${platHue},100%,60%)`;
+  ctx.shadowBlur = p.magnetOn && p.ringVisible ? 10 : 5;
+  ctx.fillStyle = `hsl(${platHue},85%,55%)`;
+  ctx.fillRect(left, top, w, PLATFORM_H);
+
+  // Top highlight
+  ctx.fillStyle = `hsla(${platHue},100%,80%,0.5)`;
+  ctx.fillRect(left + 1, top, w - 2, 2);
+
+  // Magnet indicator dots
+  if (p.magnetOn) {
+    const dotHue = hue + 160;
+    const pulse = 0.5 + 0.5 * Math.sin(p.pulse * 2);
+    ctx.fillStyle = `hsla(${dotHue},100%,80%,${0.7 + 0.3 * pulse})`;
+    const step = w / 5;
+    for (let xi = step; xi < w - 2; xi += step) {
+      ctx.fillRect(left + xi - 1, top + 4, 3, 4);
+    }
+  }
+  ctx.shadowBlur = 0;
+  ctx.restore();
+}
+
+function drawHUD() {
+  ctx.save();
+  ctx.font = 'bold 22px "Courier New", monospace';
+  ctx.textAlign = 'right';
+  ctx.shadowColor = `hsl(${hue},100%,60%)`;
+  ctx.shadowBlur = 8;
+  ctx.fillStyle = '#fff';
+  ctx.fillText(score, W - 14, 36);
+
+  ctx.font = '12px "Courier New", monospace';
+  ctx.fillStyle = `hsla(${hue},60%,70%,0.7)`;
+  ctx.fillText('BEST ' + best, W - 14, 54);
+  ctx.shadowBlur = 0;
+
+  // Speed bar
+  const speedFrac = (worldSpeed - INITIAL_SPEED) / (MAX_SPEED - INITIAL_SPEED);
+  ctx.fillStyle = `hsla(${hue},40%,30%,0.5)`;
+  ctx.fillRect(10, 14, 80, 6);
+  ctx.fillStyle = `hsl(${hue + speedFrac * 120},100%,60%)`;
+  ctx.fillRect(10, 14, 80 * speedFrac, 6);
+  ctx.fillStyle = `hsla(0,0%,100%,0.4)`;
+  ctx.font = '9px "Courier New"';
+  ctx.textAlign = 'left';
+  ctx.fillText('SPEED', 10, 11);
+
+  ctx.restore();
+}
+
+function drawStartScreen() {
+  ctx.save();
+  // Title
+  ctx.textAlign = 'center';
+  ctx.shadowColor = `hsl(${hue},100%,60%)`;
+  ctx.shadowBlur = 20;
+  ctx.fillStyle = `hsl(${hue},100%,75%)`;
+  ctx.font = 'bold 42px "Courier New", monospace';
+  ctx.fillText('PIXEL', W / 2, H / 2 - 50);
+  ctx.fillStyle = `hsl(${hue + 60},100%,75%)`;
+  ctx.fillText('LEAP', W / 2, H / 2 - 4);
+  ctx.shadowBlur = 0;
+
+  // Subtitle
+  ctx.font = '14px "Courier New", monospace';
+  ctx.fillStyle = `hsla(0,0%,100%,${0.5 + 0.5 * Math.sin(Date.now() / 500)})`;
+  ctx.fillText('TAP TO START', W / 2, H / 2 + 40);
+
+  // Instructions
+  ctx.font = '11px "Courier New", monospace';
+  ctx.fillStyle = `hsla(${hue + 160},80%,70%,0.7)`;
+  ctx.fillText('Enter the glowing ring to MAGNET LOCK', W / 2, H / 2 + 72);
+  ctx.fillStyle = `hsla(${hue},80%,70%,0.7)`;
+  ctx.fillText('Perfect landings earn bonus points', W / 2, H / 2 + 90);
+
+  ctx.restore();
+}
+
+function drawGameOver() {
+  ctx.save();
+  // Dim overlay
+  ctx.fillStyle = 'rgba(0,0,0,0.55)';
+  ctx.fillRect(0, 0, W, H);
+
+  ctx.textAlign = 'center';
+  ctx.shadowColor = '#f44';
+  ctx.shadowBlur = 18;
+  ctx.fillStyle = '#ff6666';
+  ctx.font = 'bold 34px "Courier New", monospace';
+  ctx.fillText('GAME OVER', W / 2, H / 2 - 54);
+  ctx.shadowBlur = 0;
+
+  ctx.font = 'bold 28px "Courier New", monospace';
+  ctx.fillStyle = '#fff';
+  ctx.fillText(score, W / 2, H / 2 - 8);
+
+  ctx.font = '13px "Courier New", monospace';
+  ctx.fillStyle = `hsl(${hue},80%,70%)`;
+  ctx.fillText('BEST  ' + best, W / 2, H / 2 + 18);
+
+  const tapAlpha = 0.5 + 0.5 * Math.sin(Date.now() / 450);
+  ctx.fillStyle = `rgba(255,255,255,${tapAlpha})`;
+  ctx.font = '14px "Courier New", monospace';
+  ctx.fillText('TAP TO RETRY', W / 2, H / 2 + 56);
+
+  // Share button hint
+  ctx.font = '11px "Courier New", monospace';
+  ctx.fillStyle = `hsla(${hue + 120},70%,65%,0.65)`;
+  ctx.fillText('[ SHARE ]  tap S to share score', W / 2, H / 2 + 78);
+
+  ctx.restore();
+}
+
+// ─── Share ────────────────────────────────────────────────────────────────────
+window.addEventListener('keydown', (e) => {
+  if (e.code === 'KeyS' && state === 'gameover') {
+    doShare();
+  }
+});
+canvas.addEventListener('pointerdown', (e) => {
+  // Check share tap (bottom center area on game over)
+  if (state === 'gameover') {
+    const rect = canvas.getBoundingClientRect();
+    const ty = (e.clientY - rect.top) / (rect.height / H);
+    const tx = (e.clientX - rect.left) / (rect.width / W);
+    if (ty > H / 2 + 68 && ty < H / 2 + 90 && Math.abs(tx - W / 2) < 100) {
+      doShare();
+      e.stopPropagation();
+    }
+  }
+});
+
+function doShare() {
+  const txt = `I scored ${score} in Pixel Leap! Can you beat me? 🕹️ https://balinti.github.io/pixel-leap/`;
+  if (navigator.share) {
+    navigator.share({ title: 'Pixel Leap', text: txt, url: 'https://balinti.github.io/pixel-leap/' }).catch(() => {});
+  } else {
+    navigator.clipboard.writeText(txt).then(() => {
+      // Flash brief message — handled via temp overlay
+      showToast('Copied to clipboard!');
+    }).catch(() => {});
+  }
+}
+
+function showToast(msg) {
+  // Simple canvas toast — store and fade
+  _toast = { msg, alpha: 1 };
+}
+let _toast = null;
+
+// ─── Main Loop ────────────────────────────────────────────────────────────────
+function loop(ts) {
+  if (!lastTime) lastTime = ts;
+  let dt = (ts - lastTime) / 1000;
+  lastTime = ts;
+  dt = clamp(dt, 0, 0.033);
+
+  if (state === 'playing') {
+    update(dt);
+  }
+
+  draw();
+
+  // Toast overlay
+  if (_toast) {
+    _toast.alpha -= dt * 1.5;
+    if (_toast.alpha <= 0) { _toast = null; }
+    else {
+      ctx.save();
+      ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+      ctx.globalAlpha = _toast.alpha;
+      ctx.fillStyle = 'rgba(0,0,0,0.7)';
+      ctx.fillRect(W / 2 - 90, H - 60, 180, 30);
+      ctx.fillStyle = '#fff';
+      ctx.font = '12px "Courier New"';
+      ctx.textAlign = 'center';
+      ctx.fillText(_toast.msg, W / 2, H - 40);
+      ctx.restore();
+    }
+  }
+
+  requestAnimationFrame(loop);
+}
+
+// ─── Boot ─────────────────────────────────────────────────────────────────────
+best = parseInt(localStorage.getItem(LS_KEY) || '0');
+// Pre-init a start-screen world (so grid animates)
+elapsed = 0; worldSpeed = INITIAL_SPEED; hue = 200; particles = []; platforms = []; player = { x: -99, y: -99, w: 0, h: 0, trail: [], dead: false };
+shakeFrames = 0; shakeMag = 0; slowMo = 0; lockArc = null; score = 0;
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
